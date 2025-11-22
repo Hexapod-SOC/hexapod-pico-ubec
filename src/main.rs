@@ -135,11 +135,16 @@ fn main() -> ! {
     let mut relay_servos_pin = pins.gp6.into_push_pull_output();
     let mut relay_pi_pin = pins.gp7.into_push_pull_output();
 
-    relay_servos_pin.set_high().unwrap();
-    relay_pi_pin.set_high().unwrap();
+    // Initialize relays:
+    // - Servo relay OFF (will stay off until CMD:ENABLE_SERVOS is received)
+    // - Pi relay ON (Pi can boot immediately)
+    relay_servos_pin.set_low().unwrap(); // Servos OFF until enabled via UART
+    relay_pi_pin.set_high().unwrap(); // Pi ON for boot
 
     ws.write(brightness(once(RGB8 { r: 0, g: 128, b: 0 }), 200))
         .unwrap();
+
+    uart.write_full_blocking(b"INFO:SERVOS_DISABLED_WAITING_CMD\r\n");
 
     // Track consecutive read failures for 1 minute timeout
     // 60 seconds / 0.25s delay = 240 iterations
@@ -161,6 +166,9 @@ fn main() -> ! {
     // Permanent shutdown states
     let mut servos_permanently_disabled = false;
     let mut pi_shutdown_triggered = false;
+
+    // Servo enable control - servos stay OFF until Pi explicitly enables them
+    let mut servos_enabled_by_command = false;
 
     // Shutdown command state
     let mut shutdown_active = false;
@@ -187,6 +195,26 @@ fn main() -> ! {
                             let _ = writeln!(uart, "CMD:SHUTDOWN_SCHEDULED:{}\r\n", delay_sec);
                         }
                     }
+
+                    // Check for ENABLE_SERVOS command
+                    if let Some(cmd) = parse_enable_command(&uart_buffer[..uart_index]) {
+                        if cmd == "ENABLE_SERVOS" {
+                            if !servos_permanently_disabled {
+                                servos_enabled_by_command = true;
+                                let _ = writeln!(uart, "CMD:SERVOS_ENABLED\r\n");
+                            } else {
+                                // Cannot enable servos - permanently disabled due to low voltage
+                                let _ = writeln!(
+                                    uart,
+                                    "CMD:SERVOS_ENABLE_REJECTED:PERMANENT_DISABLE\r\n"
+                                );
+                            }
+                        } else if cmd == "DISABLE_SERVOS" {
+                            servos_enabled_by_command = false;
+                            let _ = writeln!(uart, "CMD:SERVOS_DISABLED\r\n");
+                        }
+                    }
+
                     uart_index = 0;
                     uart_buffer = [0; 64];
                 }
@@ -336,18 +364,18 @@ fn main() -> ! {
             // Voltage recovered above warning threshold
             else {
                 // Normal operation relay logic
-                // Respect permanent disable flags - once disabled, stay disabled
-                if servos_permanently_disabled {
-                    relay_servos_pin.set_low().ok();
+                // Servo relay control with multiple conditions:
+                // 1. Must be explicitly enabled via UART command
+                // 2. Must not be permanently disabled due to low voltage
+                if servos_permanently_disabled || !servos_enabled_by_command {
+                    relay_servos_pin.set_low().ok(); // Keep servos OFF
                 } else {
-                    relay_servos_pin.set_high().ok(); // Normal operation: servos enabled
+                    relay_servos_pin.set_high().ok(); // Enable servos (all conditions met)
                 }
 
                 if pi_shutdown_triggered {
                     relay_pi_pin.set_low().ok(); // Keep Pi off once triggered
-                }
-
-                // Show shutdown LED if shutdown is active, otherwise show voltage color
+                } // Show shutdown LED if shutdown is active, otherwise show voltage color
                 if shutdown_active {
                     let color = if (shutdown_counter / 2) % 2 == 0 {
                         RGB8 { r: 0, g: 0, b: 255 } // Blue
@@ -570,6 +598,23 @@ fn parse_shutdown_command(buffer: &[u8]) -> Option<(&str, u32)> {
         let delay_str = parts.next()?;
         let delay_sec = parse_u32(delay_str)?;
         return Some(("SHUTDOWN", delay_sec));
+    }
+
+    None
+}
+
+// Parse enable/disable servo commands: "CMD:ENABLE_SERVOS" or "CMD:DISABLE_SERVOS"
+fn parse_enable_command(buffer: &[u8]) -> Option<&str> {
+    // Convert buffer to string
+    let s = core::str::from_utf8(buffer).ok()?;
+    let s = s.trim();
+
+    // Check if it starts with "CMD:"
+    if s.starts_with("CMD:") {
+        let cmd = s.strip_prefix("CMD:")?;
+        if cmd == "ENABLE_SERVOS" || cmd == "DISABLE_SERVOS" {
+            return Some(cmd);
+        }
     }
 
     None
