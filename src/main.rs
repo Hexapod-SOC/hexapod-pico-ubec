@@ -14,17 +14,18 @@ use waveshare_rp2040_zero as bsp;
 use defmt::*;
 use defmt_rtt as _;
 use embedded_hal::digital::OutputPin;
-use embedded_hal_0_2::adc::{Channel, OneShot};
 use embedded_hal_0_2::serial::Read;
 use panic_halt as _;
 //use panic_probe as _;
+use ads1x1x::{Ads1x1x, FullScaleRange, SlaveAddr};
 
 use bsp::entry;
 use bsp::hal::{
-    adc::{Adc, AdcPin},
     clocks::{init_clocks_and_plls, Clock},
     fugit::RateExtU32,
-    gpio, pac,
+    gpio,
+    i2c::I2C,
+    pac,
     pio::PIOExt,
     sio::Sio,
     timer::Timer,
@@ -81,15 +82,45 @@ fn main() -> ! {
         .unwrap();
     uart.write_full_blocking(b"START\r\n");
 
-    // ADC setup
-    // pins.gp26 -> external voltage divider measuring battery voltage
-    // pins.gp28 -> amplifier output measuring current (after sense resistor)
-    // To test on hardware: connect a multimeter to the ADC pin and compare readings.
-    // Adjust VOLTDIV_R1/R2 and R_SENSE constants below to match your circuit.
-    let mut adc = Adc::new(pac.ADC, &mut pac.RESETS);
-    let mut adc_battvolt = AdcPin::new(pins.gp26.into_floating_input()).unwrap();
-    let mut adc_battamp = AdcPin::new(pins.gp28.into_floating_input()).unwrap();
+    // I2C setup for ADS1115 (16-bit ADC with programmable gain)
+    // SDA: GP14, SCL: GP15 (I2C1)
+    // ADS1115 provides much better precision than internal 12-bit ADC
+    // 16-bit resolution: 65536 steps vs 4096 steps (16x better!)
+    // A0: Battery voltage (through 5x voltage divider)
+    // A1: Battery current (through amplifier and 5x voltage divider)
+    let sda_pin = pins.gp14.reconfigure();
+    let scl_pin = pins.gp15.reconfigure();
 
+    let i2c = I2C::i2c1(
+        pac.I2C1,
+        sda_pin,
+        scl_pin,
+        400.kHz(),
+        &mut pac.RESETS,
+        &clocks.system_clock,
+    );
+
+    // Initialize ADS1115 with default address (0x48) in Continuous mode
+    // Continuous mode is more reliable for repeated readings than OneShot
+    let ads = Ads1x1x::new_ads1115(i2c, SlaveAddr::default());
+
+    // Convert to Continuous conversion mode for reliable repeated readings
+    let mut ads = ads.into_continuous().ok().unwrap(); // Configure ADS1115 settings
+                                                       // Set full scale range to ±4.096V (good for 3.3V systems with 5x divider)
+                                                       // This gives us resolution of: 4.096V / 32768 = 0.000125V per step (4x better than internal ADC)
+    if let Err(_) = ads.set_full_scale_range(FullScaleRange::Within4_096V) {
+        uart.write_full_blocking(b"ADS1115 FSR error\r\n");
+    }
+
+    // Set data rate to 128 SPS (samples per second) for faster readings
+    if let Err(_) = ads.set_data_rate(ads1x1x::DataRate16Bit::Sps128) {
+        uart.write_full_blocking(b"ADS1115 rate error\r\n");
+    }
+
+    uart.write_full_blocking(b"ADS1115 Continuous mode\r\n");
+
+    // Give ADS1115 time to settle
+    delay.delay_ms(100);
     let (mut pio, sm0, _, _, _) = pac.PIO0.split(&mut pac.RESETS);
     let mut ws = Ws2812::new(
         // The onboard NeoPixel is attached to GPIO pin #16 on the Waveshare RP2040-Zero.
@@ -179,15 +210,29 @@ fn main() -> ! {
             }
         }
 
-        let volt_at_pin = read_adc_voltage_avrg(&mut adc, &mut adc_battvolt, 10);
-        let amp_at_pin = read_adc_voltage_avrg(&mut adc, &mut adc_battamp, 10);
+        // Read from ADS1115 16-bit ADC in Continuous mode
+        // Channel A0: Battery voltage (through 5x divider)
+        // Channel A1: Battery current (through amplifier and 5x divider)
+        // Take 10 samples per channel for averaging, then switch channels
+        // This is more efficient than switching every reading
+        let volt_at_pin = read_ads1115_a0(&mut ads, &mut delay, 10);
+        let amp_at_pin = read_ads1115_a1(&mut ads, &mut delay, 10);
+
+        // Debug: check if readings are failing
+        if volt_at_pin.is_none() {
+            let _ = writeln!(uart, "ERROR:ADS_A0_READ_FAILED\r\n");
+        }
+        if amp_at_pin.is_none() {
+            let _ = writeln!(uart, "ERROR:ADS_A1_READ_FAILED\r\n");
+        }
 
         if let (Some(v_pin), Some(a_pin)) = (volt_at_pin, amp_at_pin) {
             // Successfully read ADC values, reset failure counter
             failed_read_count = 0;
 
             // Apply voltage divider calculations to get actual battery voltage and current
-            // Following Arduino example principle: ADC reading → voltage divider correction
+            // ADS1115 gives us 16-bit precision with ±4.096V range
+            // Resolution: 0.000125V per step (much better than internal 12-bit ADC)
             let batt_voltage = compute_batt_voltage(v_pin);
             let batt_current = compute_batt_current(a_pin);
 
@@ -305,45 +350,129 @@ fn main() -> ! {
     }
 }
 
-fn read_adc_voltage<T: Channel<Adc, ID = u8>>(adc: &mut Adc, pin: &mut T) -> Option<f32> {
-    const ADC_MAX: f32 = 4095.0; // 12-bit ADC (0-4095)
-    const VREF: f32 = 3.3; // RP2040 ADC reference voltage
+fn read_ads1115_a0<I2C, E, D>(
+    adc: &mut Ads1x1x<
+        ads1x1x::interface::I2cInterface<I2C>,
+        ads1x1x::ic::Ads1115,
+        ads1x1x::ic::Resolution16Bit,
+        ads1x1x::mode::Continuous,
+    >,
+    delay: &mut D,
+    samples: usize,
+) -> Option<f32>
+where
+    I2C: embedded_hal_0_2::blocking::i2c::Write<Error = E>
+        + embedded_hal_0_2::blocking::i2c::WriteRead<Error = E>,
+    D: embedded_hal_0_2::blocking::delay::DelayMs<u32>,
+{
+    // ADS1115: 16-bit ADC with ±4.096V full scale range
+    // Resolution: 4.096V / 32768 = 0.000125V per step
+    // This is 6.4x better than RP2040's internal 12-bit ADC (0.000806V per step)
 
-    // explicitly specify the OneShot trait type params
-    match <Adc as OneShot<Adc, u16, T>>::read(adc, pin) {
-        Ok(raw) => {
-            // Calculate voltage at ADC pin using voltage divider principle
-            // Similar to Arduino example: temp = val/4.092
-            // ADC resolution: VREF/ADC_MAX = 3.3/4095 ≈ 0.000806V per step
-            let v = (raw as f32) * VREF / ADC_MAX;
-            Some(if v < 0.05 { 0.0 } else { v })
+    const FSR: f32 = 4.096; // Full Scale Range in volts
+    const ADC_MAX: f32 = 32768.0; // 16-bit signed maximum value
+
+    // In Continuous mode: select channel once, then read multiple samples
+    // This avoids constantly switching channels which can introduce errors
+    if let Err(_) = adc.select_channel(&mut ads1x1x::channel::SingleA0) {
+        return None;
+    }
+
+    // CRITICAL: Wait after channel switch for ADC to settle
+    // At 128 SPS, conversion takes ~8ms
+    // Discard first few readings to ensure we're reading from the correct channel
+    for _ in 0..3 {
+        delay.delay_ms(10); // Wait for conversion
+        let _ = adc.read(); // Discard stale data
+    }
+
+    // Take multiple readings and average them for better accuracy
+    let mut total: f32 = 0.0;
+    let mut successful_reads = 0;
+
+    for _ in 0..samples {
+        delay.delay_ms(10); // Wait for fresh conversion (~8ms needed at 128 SPS)
+
+        match adc.read() {
+            Ok(raw) => {
+                let v = (raw as f32) * FSR / ADC_MAX;
+                total += v;
+                successful_reads += 1;
+            }
+            Err(_) => {}
         }
-        Err(_) => None,
+    }
+
+    if successful_reads > 0 {
+        let avg = total / successful_reads as f32;
+        // Filter out noise below 50mV
+        Some(if avg.abs() < 0.05 { 0.0 } else { avg })
+    } else {
+        None
     }
 }
-
-fn read_adc_voltage_avrg<T: Channel<Adc, ID = u8>>(
-    adc: &mut Adc,
-    pin: &mut T,
+fn read_ads1115_a1<I2C, E, D>(
+    adc: &mut Ads1x1x<
+        ads1x1x::interface::I2cInterface<I2C>,
+        ads1x1x::ic::Ads1115,
+        ads1x1x::ic::Resolution16Bit,
+        ads1x1x::mode::Continuous,
+    >,
+    delay: &mut D,
     samples: usize,
-) -> Option<f32> {
-    let mut total = 0.0;
+) -> Option<f32>
+where
+    I2C: embedded_hal_0_2::blocking::i2c::Write<Error = E>
+        + embedded_hal_0_2::blocking::i2c::WriteRead<Error = E>,
+    D: embedded_hal_0_2::blocking::delay::DelayMs<u32>,
+{
+    const FSR: f32 = 4.096;
+    const ADC_MAX: f32 = 32768.0;
+
+    // In Continuous mode: select channel once, then read multiple samples
+    if let Err(_) = adc.select_channel(&mut ads1x1x::channel::SingleA1) {
+        return None;
+    }
+
+    // CRITICAL: Wait after channel switch and discard stale readings
+    for _ in 0..3 {
+        delay.delay_ms(10);
+        let _ = adc.read();
+    }
+
+    // Take multiple readings and average them for better accuracy
+    let mut total: f32 = 0.0;
+    let mut successful_reads = 0;
+
     for _ in 0..samples {
-        if let Some(voltage) = read_adc_voltage(adc, pin) {
-            total += voltage;
+        delay.delay_ms(10); // Wait for fresh conversion
+
+        match adc.read() {
+            Ok(raw) => {
+                let v = (raw as f32) * FSR / ADC_MAX;
+                total += v;
+                successful_reads += 1;
+            }
+            Err(_) => {}
         }
     }
-    Some(total / samples as f32)
+
+    if successful_reads > 0 {
+        let avg = total / successful_reads as f32;
+        Some(if avg.abs() < 0.05 { 0.0 } else { avg })
+    } else {
+        None
+    }
 }
 
 fn compute_batt_voltage(v_pin: f32) -> f32 {
-    // Voltage divider calculation for RP2040 Pico (3.3V, 12-bit ADC)
+    // Voltage divider calculation using ADS1115 (16-bit, ±4.096V range)
     // Based on Arduino voltage divider module principle with 5x reduction
     // Vin = Vout × 5 (standard voltage divider module)
     //
-    // For 3.3V system: max detectable voltage = 3.3V × 5 = 16.5V
-    // ADC resolution: 3.3V / 4095 = 0.000806V per step
-    // Voltage detection resolution: 0.000806V × 5 = 0.00403V
+    // ADS1115 with ±4.096V range: max detectable voltage = 4.096V × 5 = 20.48V
+    // ADC resolution: 4.096V / 32768 = 0.000125V per step
+    // Voltage detection resolution: 0.000125V × 5 = 0.000625V (64x better than Arduino!)
 
     const VOLTGAIN: f32 = 5.0; // Standard 5x voltage divider module
     const OFFSET: f32 = 0.0; // Calibration offset (adjust if needed)
@@ -353,19 +482,19 @@ fn compute_batt_voltage(v_pin: f32) -> f32 {
 }
 
 fn compute_batt_current(a_pin: f32) -> f32 {
-    // Current sensing voltage divider calculation for RP2040 Pico
+    // Current sensing voltage divider calculation using ADS1115
     // Using standard 5x voltage divider module (same as voltage measurement)
     // The amplifier output voltage is proportional to current through sense resistor
 
     const VOLTGAIN: f32 = 5.0; // Standard 5x voltage divider module
 
-    // ADC voltage resolution with divider: 0.000806V × 5 = 0.00403V per step
+    // ADS1115 resolution with divider: 0.000125V × 5 = 0.000625V per step
     // Restore the actual voltage at the amplifier output
     let amplifier_voltage = a_pin * VOLTGAIN;
 
     // Convert amplifier voltage to current using calibrated linear equation
     // Current (A) = slope × voltage + offset
-    // TODO: Calibrate these values with actual current measurements
+    // TODO: Recalibrate these values with actual current measurements using ADS1115
     -49.09 * amplifier_voltage + 190.00
 }
 
