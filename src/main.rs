@@ -36,6 +36,7 @@ use core::fmt::Write;
 use core::iter::once;
 use smart_leds::{brightness, SmartLedsWrite, RGB8};
 use ws2812_pio::Ws2812;
+
 #[entry]
 fn main() -> ! {
     info!("Program start");
@@ -100,8 +101,11 @@ fn main() -> ! {
     );
 
     //let mut led_pin = pins.led.into_push_pull_output();
-    let mut relay_pin = pins.gp29.into_push_pull_output();
-    relay_pin.set_high().unwrap();
+    let mut relay_servos_pin = pins.gp6.into_push_pull_output();
+    let mut relay_pi_pin = pins.gp7.into_push_pull_output();
+
+    relay_servos_pin.set_high().unwrap();
+    relay_pi_pin.set_high().unwrap();
 
     ws.write(brightness(once(RGB8 { r: 0, g: 128, b: 0 }), 200))
         .unwrap();
@@ -167,7 +171,7 @@ fn main() -> ! {
 
             // Time's up - disconnect relay
             if shutdown_counter >= shutdown_iterations {
-                relay_pin.set_low().ok();
+                relay_servos_pin.set_low().ok();
                 let _ = ws.write(brightness(once(RGB8 { r: 0, g: 0, b: 255 }), 100));
                 let _ = writeln!(uart, "CMD:SHUTDOWN_EXECUTED\r\n");
                 shutdown_active = false;
@@ -182,12 +186,14 @@ fn main() -> ! {
             // Successfully read ADC values, reset failure counter
             failed_read_count = 0;
 
+            // Apply voltage divider calculations to get actual battery voltage and current
+            // Following Arduino example principle: ADC reading → voltage divider correction
             let batt_voltage = compute_batt_voltage(v_pin);
-            let batt_current = compute_batt_current(a_pin * 2.5);
+            let batt_current = compute_batt_current(a_pin);
 
             // CRITICAL: Check for voltage below 6V - immediate disconnect, no waiting!
             if batt_voltage < LIPO_CRITICAL_VOLTAGE && batt_voltage >= 0.5 {
-                relay_pin.set_low().ok();
+                relay_servos_pin.set_low().ok();
                 let _ = ws.write(brightness(once(RGB8 { r: 255, g: 0, b: 0 }), 100));
                 let _ = writeln!(
                     uart,
@@ -228,7 +234,7 @@ fn main() -> ! {
 
                 // Time's up - disconnect relay
                 if low_voltage_counter >= WARNING_ITERATIONS {
-                    relay_pin.set_low().ok();
+                    relay_servos_pin.set_low().ok();
                     let _ = ws.write(brightness(once(RGB8 { r: 255, g: 0, b: 0 }), 100));
                     let _ = writeln!(uart, "CRITICAL:LOW_VOLTAGE_TIMEOUT:{:.3}\r\n", batt_voltage);
                 }
@@ -255,9 +261,9 @@ fn main() -> ! {
 
                 // Normal operation - original relay logic
                 if batt_voltage > 6.6 {
-                    relay_pin.set_low().ok();
+                    relay_servos_pin.set_low().ok();
                 } else {
-                    relay_pin.set_high().ok();
+                    relay_servos_pin.set_high().ok();
                 }
 
                 // Show shutdown LED if shutdown is active, otherwise show voltage color
@@ -289,7 +295,7 @@ fn main() -> ! {
 
             if failed_read_count >= MAX_FAILED_READS {
                 // More than 1 minute of failed reads, disconnect relay
-                relay_pin.set_low().ok();
+                relay_servos_pin.set_low().ok();
                 let _ = ws.write(brightness(once(RGB8 { r: 255, g: 0, b: 0 }), 100));
                 let _ = writeln!(uart, "ERROR:ADC_TIMEOUT:{}\r\n", failed_read_count);
             }
@@ -300,12 +306,15 @@ fn main() -> ! {
 }
 
 fn read_adc_voltage<T: Channel<Adc, ID = u8>>(adc: &mut Adc, pin: &mut T) -> Option<f32> {
-    const ADC_MAX: f32 = 4095.0;
-    const VREF: f32 = 3.3;
+    const ADC_MAX: f32 = 4095.0; // 12-bit ADC (0-4095)
+    const VREF: f32 = 3.3; // RP2040 ADC reference voltage
 
     // explicitly specify the OneShot trait type params
     match <Adc as OneShot<Adc, u16, T>>::read(adc, pin) {
         Ok(raw) => {
+            // Calculate voltage at ADC pin using voltage divider principle
+            // Similar to Arduino example: temp = val/4.092
+            // ADC resolution: VREF/ADC_MAX = 3.3/4095 ≈ 0.000806V per step
             let v = (raw as f32) * VREF / ADC_MAX;
             Some(if v < 0.05 { 0.0 } else { v })
         }
@@ -328,20 +337,36 @@ fn read_adc_voltage_avrg<T: Channel<Adc, ID = u8>>(
 }
 
 fn compute_batt_voltage(v_pin: f32) -> f32 {
-    const VOLTDIV_R2: f32 = 10_000.0; // 10k ohm resistor
-    const VOLTDIV_R1: f32 = 22_000.0; // 22k ohm resistor
-    const VOLTGAIN: f32 = (VOLTDIV_R1 + VOLTDIV_R2) / VOLTDIV_R2;
-    v_pin * VOLTGAIN
+    // Voltage divider calculation for RP2040 Pico (3.3V, 12-bit ADC)
+    // Based on Arduino voltage divider module principle with 5x reduction
+    // Vin = Vout × 5 (standard voltage divider module)
+    //
+    // For 3.3V system: max detectable voltage = 3.3V × 5 = 16.5V
+    // ADC resolution: 3.3V / 4095 = 0.000806V per step
+    // Voltage detection resolution: 0.000806V × 5 = 0.00403V
+
+    const VOLTGAIN: f32 = 5.0; // Standard 5x voltage divider module
+    const OFFSET: f32 = 0.0; // Calibration offset (adjust if needed)
+
+    // Convert ADC voltage to actual battery voltage
+    (v_pin * VOLTGAIN) + OFFSET
 }
 
 fn compute_batt_current(a_pin: f32) -> f32 {
-    const VOLTDIV_R2: f32 = 10_000.0; // 10k ohm resistor
-    const VOLTDIV_R1: f32 = 22_000.0; // 22k ohm resistor
-    const VOLTGAIN: f32 = (VOLTDIV_R1 + VOLTDIV_R2) / VOLTDIV_R2;
+    // Current sensing voltage divider calculation for RP2040 Pico
+    // Using standard 5x voltage divider module (same as voltage measurement)
+    // The amplifier output voltage is proportional to current through sense resistor
 
-    const AMP_OFFSET: f32 = 1.6329;
-    const AMP_GAIN: f32 = 0.01176;
-    ((a_pin * VOLTGAIN) - AMP_OFFSET) * AMP_GAIN
+    const VOLTGAIN: f32 = 5.0; // Standard 5x voltage divider module
+
+    // ADC voltage resolution with divider: 0.000806V × 5 = 0.00403V per step
+    // Restore the actual voltage at the amplifier output
+    let amplifier_voltage = a_pin * VOLTGAIN;
+
+    // Convert amplifier voltage to current using calibrated linear equation
+    // Current (A) = slope × voltage + offset
+    // TODO: Calibrate these values with actual current measurements
+    -49.09 * amplifier_voltage + 190.00
 }
 
 fn voltage_to_rgb(voltage: f32) -> RGB8 {
