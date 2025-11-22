@@ -148,6 +148,8 @@ fn main() -> ! {
     let mut failed_read_count: u32 = 0;
 
     // LiPo battery protection settings (2S LiPo: 6.0-8.4V range)
+    const SERVO_DISABLE_VOLTAGE: f32 = 6.6; // Below this, servos permanently disabled
+    const PI_SHUTDOWN_VOLTAGE: f32 = 6.3; // Below this, Pi is shut down (which cuts Pico power)
     const LIPO_LOW_VOLTAGE: f32 = 6.4; // Warning threshold (3.2V per cell)
     const LIPO_CRITICAL_VOLTAGE: f32 = 6.0; // Critical cutoff (3.0V per cell)
     const WARNING_TIME_SEC: u32 = 30; // Countdown time in seconds
@@ -155,6 +157,10 @@ fn main() -> ! {
 
     let mut low_voltage_counter: u32 = 0;
     let mut warning_active = false;
+
+    // Permanent shutdown states
+    let mut servos_permanently_disabled = false;
+    let mut pi_shutdown_triggered = false;
 
     // Shutdown command state
     let mut shutdown_active = false;
@@ -236,9 +242,40 @@ fn main() -> ! {
             let batt_voltage = compute_batt_voltage(v_pin);
             let batt_current = compute_batt_current(a_pin);
 
+            // NEW LOGIC: Permanent servo disable below 6.6V
+            if batt_voltage < SERVO_DISABLE_VOLTAGE
+                && batt_voltage >= 0.5
+                && !servos_permanently_disabled
+            {
+                servos_permanently_disabled = true;
+                relay_servos_pin.set_low().ok();
+                let _ = ws.write(brightness(once(RGB8 { r: 255, g: 0, b: 0 }), 100));
+                let _ = writeln!(
+                    uart,
+                    "CRITICAL:SERVOS_DISABLED_PERMANENT:{:.3}\r\n",
+                    batt_voltage
+                );
+            }
+
+            // NEW LOGIC: Pi shutdown below 6.3V (this will cut Pico power)
+            if batt_voltage < PI_SHUTDOWN_VOLTAGE && batt_voltage >= 0.5 && !pi_shutdown_triggered {
+                pi_shutdown_triggered = true;
+                relay_pi_pin.set_low().ok(); // Cut Pi power, which will also cut Pico
+                let _ = ws.write(brightness(
+                    once(RGB8 {
+                        r: 128,
+                        g: 0,
+                        b: 128,
+                    }),
+                    100,
+                ));
+                let _ = writeln!(uart, "CRITICAL:PI_SHUTDOWN:{:.3}\r\n", batt_voltage);
+            }
+
             // CRITICAL: Check for voltage below 6V - immediate disconnect, no waiting!
             if batt_voltage < LIPO_CRITICAL_VOLTAGE && batt_voltage >= 0.5 {
                 relay_servos_pin.set_low().ok();
+                relay_pi_pin.set_low().ok();
                 let _ = ws.write(brightness(once(RGB8 { r: 255, g: 0, b: 0 }), 100));
                 let _ = writeln!(
                     uart,
@@ -298,17 +335,16 @@ fn main() -> ! {
             }
             // Voltage recovered above warning threshold
             else {
-                /*                 if warning_active {
-                    warning_active = false;
-                    low_voltage_counter = 0;
-                    let _ = writeln!(uart, "INFO:VOLTAGE_RECOVERED:{:.3}\r\n", batt_voltage);
-                } */
-
-                // Normal operation - original relay logic
-                if batt_voltage > 6.6 {
+                // Normal operation relay logic
+                // Respect permanent disable flags - once disabled, stay disabled
+                if servos_permanently_disabled {
                     relay_servos_pin.set_low().ok();
                 } else {
-                    relay_servos_pin.set_high().ok();
+                    relay_servos_pin.set_high().ok(); // Normal operation: servos enabled
+                }
+
+                if pi_shutdown_triggered {
+                    relay_pi_pin.set_low().ok(); // Keep Pi off once triggered
                 }
 
                 // Show shutdown LED if shutdown is active, otherwise show voltage color
@@ -339,8 +375,9 @@ fn main() -> ! {
             failed_read_count += 1;
 
             if failed_read_count >= MAX_FAILED_READS {
-                // More than 1 minute of failed reads, disconnect relay
+                // More than 1 minute of failed reads, disconnect everything for safety
                 relay_servos_pin.set_low().ok();
+                relay_pi_pin.set_low().ok();
                 let _ = ws.write(brightness(once(RGB8 { r: 255, g: 0, b: 0 }), 100));
                 let _ = writeln!(uart, "ERROR:ADC_TIMEOUT:{}\r\n", failed_read_count);
             }
