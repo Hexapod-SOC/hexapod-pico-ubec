@@ -14,6 +14,7 @@ use waveshare_rp2040_zero as bsp;
 use defmt::*;
 use defmt_rtt as _;
 use embedded_hal::digital::OutputPin;
+use embedded_hal::pwm::SetDutyCycle;
 use embedded_hal_0_2::serial::Read;
 use panic_halt as _;
 //use panic_probe as _;
@@ -27,6 +28,7 @@ use bsp::hal::{
     i2c::I2C,
     pac,
     pio::PIOExt,
+    pwm::Slices,
     sio::Sio,
     timer::Timer,
     uart::{DataBits, StopBits, UartConfig, UartPeripheral},
@@ -37,6 +39,29 @@ use core::fmt::Write;
 use core::iter::once;
 use smart_leds::{brightness, SmartLedsWrite, RGB8};
 use ws2812_pio::Ws2812;
+
+// Beep function for buzzer alerts
+fn beep<D, C>(channel: &mut C, delay: &mut D, frequency: u32, duration_ms: u32)
+where
+    D: embedded_hal_0_2::blocking::delay::DelayMs<u32>,
+    C: embedded_hal::pwm::SetDutyCycle,
+{
+    // Calculate PWM top value for desired frequency
+    // System clock is 125 MHz, PWM is phase-correct (divides by 2)
+    // Top value = (125_000_000 / (2 * frequency)) - 1
+    let top = (125_000_000 / (2 * frequency)).saturating_sub(1) as u16;
+
+    // Set 50% duty cycle for audible tone
+    let duty = top / 2;
+
+    // Turn on buzzer with PWM
+    let _ = channel.set_duty_cycle(duty);
+    delay.delay_ms(duration_ms);
+
+    // CRITICAL: Ensure buzzer is completely OFF to prevent overheating
+    let _ = channel.set_duty_cycle(0);
+    delay.delay_ms(100); // Short pause between beeps
+}
 
 #[entry]
 fn main() -> ! {
@@ -131,8 +156,21 @@ fn main() -> ! {
         timer.count_down(),
     );
 
+    // Initialize PWM for buzzer on GP6
+    let mut pwm_slices = Slices::new(pac.PWM, &mut pac.RESETS);
+    let pwm3 = &mut pwm_slices.pwm3;
+    pwm3.set_ph_correct();
+    pwm3.enable();
+
+    // Configure PWM channel A on PWM3 for GP6
+    let buzzer_channel = &mut pwm3.channel_a;
+    buzzer_channel.output_to(pins.gp6);
+
+    // CRITICAL: Ensure buzzer starts OFF to prevent overheating
+    let _ = buzzer_channel.set_duty_cycle(0);
+
     //let mut led_pin = pins.led.into_push_pull_output();
-    let mut relay_servos_pin = pins.gp6.into_push_pull_output();
+    let mut relay_servos_pin = pins.gp8.into_push_pull_output();
     let mut relay_pi_pin = pins.gp7.into_push_pull_output();
 
     // Initialize relays:
@@ -145,6 +183,11 @@ fn main() -> ! {
         .unwrap();
 
     uart.write_full_blocking(b"INFO:SERVOS_DISABLED_WAITING_CMD\r\n");
+
+    // Startup beep sequence - 3 short beeps
+    for _ in 0..3 {
+        beep(buzzer_channel, &mut delay, 2000, 100);
+    }
 
     // Track consecutive read failures for 1 minute timeout
     // 60 seconds / 0.25s delay = 240 iterations
@@ -283,6 +326,10 @@ fn main() -> ! {
                     "CRITICAL:SERVOS_DISABLED_PERMANENT:{:.3}\r\n",
                     batt_voltage
                 );
+                // Alert beep: 2 long beeps at 1kHz
+                for _ in 0..2 {
+                    beep(buzzer_channel, &mut delay, 1000, 500);
+                }
             }
 
             // NEW LOGIC: Pi shutdown below 6.3V (this will cut Pico power)
@@ -298,6 +345,10 @@ fn main() -> ! {
                     100,
                 ));
                 let _ = writeln!(uart, "CRITICAL:PI_SHUTDOWN:{:.3}\r\n", batt_voltage);
+                // Alert beep: 3 long beeps at 800Hz
+                for _ in 0..3 {
+                    beep(buzzer_channel, &mut delay, 800, 600);
+                }
             }
 
             // CRITICAL: Check for voltage below 6V - immediate disconnect, no waiting!
@@ -310,6 +361,10 @@ fn main() -> ! {
                     "CRITICAL:VOLTAGE_LOW:{:.3}:{:.1}\r\n",
                     batt_voltage, LIPO_CRITICAL_VOLTAGE
                 );
+                // Critical alert beep: 5 rapid beeps at 2.5kHz
+                for _ in 0..5 {
+                    beep(buzzer_channel, &mut delay, 2500, 150);
+                }
                 warning_active = false;
                 low_voltage_counter = 0;
             }
@@ -347,6 +402,10 @@ fn main() -> ! {
                     relay_servos_pin.set_low().ok();
                     let _ = ws.write(brightness(once(RGB8 { r: 255, g: 0, b: 0 }), 100));
                     let _ = writeln!(uart, "CRITICAL:LOW_VOLTAGE_TIMEOUT:{:.3}\r\n", batt_voltage);
+                    // Timeout alert beep: 4 medium beeps at 1.5kHz
+                    for _ in 0..4 {
+                        beep(buzzer_channel, &mut delay, 1500, 300);
+                    }
                 }
 
                 // Flash LED during warning
@@ -408,6 +467,10 @@ fn main() -> ! {
                 relay_pi_pin.set_low().ok();
                 let _ = ws.write(brightness(once(RGB8 { r: 255, g: 0, b: 0 }), 100));
                 let _ = writeln!(uart, "ERROR:ADC_TIMEOUT:{}\r\n", failed_read_count);
+                // ADC error beep: 6 very short beeps at 3kHz
+                for _ in 0..6 {
+                    beep(buzzer_channel, &mut delay, 3000, 100);
+                }
             }
         }
 
