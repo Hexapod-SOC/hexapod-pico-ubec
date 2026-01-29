@@ -171,13 +171,13 @@ fn main() -> ! {
 
     //let mut led_pin = pins.led.into_push_pull_output();
     let mut relay_servos_pin = pins.gp8.into_push_pull_output();
-    let mut relay_pi_pin = pins.gp7.into_push_pull_output();
+    let mut relay_all_pin = pins.gp7.into_push_pull_output();
 
     // Initialize relays:
     // - Servo relay OFF (will stay off until CMD:ENABLE_SERVOS is received)
     // - Pi relay ON (Pi can boot immediately)
     relay_servos_pin.set_low().unwrap(); // Servos OFF until enabled via UART
-    relay_pi_pin.set_high().unwrap(); // Pi ON for boot
+    relay_all_pin.set_high().unwrap(); // Pi ON for boot
 
     ws.write(brightness(once(RGB8 { r: 0, g: 128, b: 0 }), 200))
         .unwrap();
@@ -185,9 +185,9 @@ fn main() -> ! {
     uart.write_full_blocking(b"INFO:SERVOS_DISABLED_WAITING_CMD\r\n");
 
     // Startup beep sequence - 3 short beeps
-    for _ in 0..3 {
-        beep(buzzer_channel, &mut delay, 2000, 100);
-    }
+    // for _ in 0..3 {
+    //     beep(buzzer_channel, &mut delay, 2000, 100);
+    // }
 
     // Track consecutive read failures for 1 minute timeout
     // 60 seconds / 0.25s delay = 240 iterations
@@ -327,15 +327,15 @@ fn main() -> ! {
                     batt_voltage
                 );
                 // Alert beep: 2 long beeps at 1kHz
-                for _ in 0..2 {
-                    beep(buzzer_channel, &mut delay, 1000, 500);
-                }
+                // for _ in 0..2 {
+                //     beep(buzzer_channel, &mut delay, 1000, 500);
+                // }
             }
 
             // NEW LOGIC: Pi shutdown below 6.3V (this will cut Pico power)
             if batt_voltage < PI_SHUTDOWN_VOLTAGE && batt_voltage >= 0.5 && !pi_shutdown_triggered {
                 pi_shutdown_triggered = true;
-                relay_pi_pin.set_low().ok(); // Cut Pi power, which will also cut Pico
+                relay_all_pin.set_low().ok(); // Cut Pi power, which will also cut Pico
                 let _ = ws.write(brightness(
                     once(RGB8 {
                         r: 128,
@@ -346,15 +346,15 @@ fn main() -> ! {
                 ));
                 let _ = writeln!(uart, "CRITICAL:PI_SHUTDOWN:{:.3}\r\n", batt_voltage);
                 // Alert beep: 3 long beeps at 800Hz
-                for _ in 0..3 {
-                    beep(buzzer_channel, &mut delay, 800, 600);
-                }
+                // for _ in 0..3 {
+                //     beep(buzzer_channel, &mut delay, 800, 600);
+                // }
             }
 
             // CRITICAL: Check for voltage below 6V - immediate disconnect, no waiting!
             if batt_voltage < LIPO_CRITICAL_VOLTAGE && batt_voltage >= 0.5 {
                 relay_servos_pin.set_low().ok();
-                relay_pi_pin.set_low().ok();
+                relay_all_pin.set_low().ok();
                 let _ = ws.write(brightness(once(RGB8 { r: 255, g: 0, b: 0 }), 100));
                 let _ = writeln!(
                     uart,
@@ -362,9 +362,9 @@ fn main() -> ! {
                     batt_voltage, LIPO_CRITICAL_VOLTAGE
                 );
                 // Critical alert beep: 5 rapid beeps at 2.5kHz
-                for _ in 0..5 {
-                    beep(buzzer_channel, &mut delay, 2500, 150);
-                }
+                // for _ in 0..5 {
+                //     beep(buzzer_channel, &mut delay, 2500, 150);
+                // }
                 warning_active = false;
                 low_voltage_counter = 0;
             }
@@ -433,7 +433,7 @@ fn main() -> ! {
                 }
 
                 if pi_shutdown_triggered {
-                    relay_pi_pin.set_low().ok(); // Keep Pi off once triggered
+                    relay_all_pin.set_low().ok(); // Keep Pi off once triggered
                 } // Show shutdown LED if shutdown is active, otherwise show voltage color
                 if shutdown_active {
                     let color = if (shutdown_counter / 2) % 2 == 0 {
@@ -455,7 +455,7 @@ fn main() -> ! {
             let _ = writeln!(
                 uart,
                 "DATA:VOLTAGE:{:.3}\r\nDATA:CURRENT:{:.3}\r\n",
-                batt_voltage, batt_current
+                batt_voltage, 0 /*batt_current*/
             );
         } else {
             // Failed to read ADC values
@@ -464,13 +464,13 @@ fn main() -> ! {
             if failed_read_count >= MAX_FAILED_READS {
                 // More than 1 minute of failed reads, disconnect everything for safety
                 relay_servos_pin.set_low().ok();
-                relay_pi_pin.set_low().ok();
+                relay_all_pin.set_low().ok();
                 let _ = ws.write(brightness(once(RGB8 { r: 255, g: 0, b: 0 }), 100));
                 let _ = writeln!(uart, "ERROR:ADC_TIMEOUT:{}\r\n", failed_read_count);
                 // ADC error beep: 6 very short beeps at 3kHz
-                for _ in 0..6 {
-                    beep(buzzer_channel, &mut delay, 3000, 100);
-                }
+                // for _ in 0..6 {
+                //     beep(buzzer_channel, &mut delay, 3000, 100);
+                // }
             }
         }
 
