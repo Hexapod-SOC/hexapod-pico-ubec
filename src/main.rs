@@ -197,7 +197,7 @@ fn main() -> ! {
 
     // LiPo battery protection settings (2S LiPo: 6.0-8.4V range)
     const SERVO_DISABLE_VOLTAGE: f32 = 6.6; // Below this, servos permanently disabled
-    const PI_SHUTDOWN_VOLTAGE: f32 = 6.3; // Below this, Pi is shut down (which cuts Pico power)
+    const ALL_SHUTDOWN_VOLTAGE: f32 = 6.3; // Below this, Pi is shut down (which cuts Pico power)
     const LIPO_LOW_VOLTAGE: f32 = 6.4; // Warning threshold (3.2V per cell)
     const LIPO_CRITICAL_VOLTAGE: f32 = 6.0; // Critical cutoff (3.0V per cell)
     const WARNING_TIME_SEC: u32 = 30; // Countdown time in seconds
@@ -333,7 +333,8 @@ fn main() -> ! {
             }
 
             // NEW LOGIC: Pi shutdown below 6.3V (this will cut Pico power)
-            if batt_voltage < PI_SHUTDOWN_VOLTAGE && batt_voltage >= 0.5 && !pi_shutdown_triggered {
+            if batt_voltage < ALL_SHUTDOWN_VOLTAGE && batt_voltage >= 0.5 && !pi_shutdown_triggered
+            {
                 pi_shutdown_triggered = true;
                 relay_all_pin.set_low().ok(); // Cut Pi power, which will also cut Pico
                 let _ = ws.write(brightness(
