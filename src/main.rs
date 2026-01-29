@@ -208,7 +208,7 @@ fn main() -> ! {
 
     // Permanent shutdown states
     let mut servos_permanently_disabled = false;
-    let mut pi_shutdown_triggered = false;
+    let mut all_shutdown_triggered = false;
 
     // Servo enable control - servos stay OFF until Pi explicitly enables them
     let mut servos_enabled_by_command = false;
@@ -333,9 +333,9 @@ fn main() -> ! {
             }
 
             // NEW LOGIC: Pi shutdown below 6.3V (this will cut Pico power)
-            if batt_voltage < ALL_SHUTDOWN_VOLTAGE && batt_voltage >= 0.5 && !pi_shutdown_triggered
+            if batt_voltage < ALL_SHUTDOWN_VOLTAGE && batt_voltage >= 0.5 && !all_shutdown_triggered
             {
-                pi_shutdown_triggered = true;
+                all_shutdown_triggered = true;
                 relay_all_pin.set_low().ok(); // Cut Pi power, which will also cut Pico
                 let _ = ws.write(brightness(
                     once(RGB8 {
@@ -433,7 +433,7 @@ fn main() -> ! {
                     relay_servos_pin.set_high().ok(); // Enable servos (all conditions met)
                 }
 
-                if pi_shutdown_triggered {
+                if all_shutdown_triggered {
                     relay_all_pin.set_low().ok(); // Keep Pi off once triggered
                 } // Show shutdown LED if shutdown is active, otherwise show voltage color
                 if shutdown_active {
