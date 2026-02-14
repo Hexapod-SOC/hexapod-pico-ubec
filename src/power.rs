@@ -10,6 +10,15 @@ use crate::led::voltage_to_rgb;
 use crate::relay::set_relay_enabled;
 use crate::state::PowerState;
 
+fn request_pi_shutdown<U>(uart: &mut U, state: &mut PowerState)
+where
+    U: Write,
+{
+    if state.mark_pi_shutdown_sent() {
+        let _ = writeln!(uart, "CMD:PI_SHUTDOWN\r\n");
+    }
+}
+
 pub fn handle_battery_voltage<U, R1, R2, W, C, D>(
     batt_voltage: f32,
     state: &mut PowerState,
@@ -32,11 +41,8 @@ pub fn handle_battery_voltage<U, R1, R2, W, C, D>(
         && !state.servos_permanently_disabled
     {
         state.servos_permanently_disabled = true;
-        set_relay_enabled(
-            relay_servos_pin,
-            false,
-            config::SERVO_RELAY_ACTIVE_HIGH,
-        );
+        set_relay_enabled(relay_servos_pin, false, config::SERVO_RELAY_ACTIVE_HIGH);
+        request_pi_shutdown(uart, state);
         let _ = ws.write(brightness(
             core::iter::once(RGB8 { r: 255, g: 0, b: 0 }),
             100,
@@ -74,11 +80,7 @@ pub fn handle_battery_voltage<U, R1, R2, W, C, D>(
     }
 
     if batt_voltage < config::LIPO_CRITICAL_VOLTAGE && batt_voltage >= 0.5 {
-        set_relay_enabled(
-            relay_servos_pin,
-            false,
-            config::SERVO_RELAY_ACTIVE_HIGH,
-        );
+        set_relay_enabled(relay_servos_pin, false, config::SERVO_RELAY_ACTIVE_HIGH);
         set_relay_enabled(relay_all_pin, false, config::ALL_RELAY_ACTIVE_HIGH);
         let _ = ws.write(brightness(
             core::iter::once(RGB8 { r: 255, g: 0, b: 0 }),
@@ -126,11 +128,8 @@ pub fn handle_battery_voltage<U, R1, R2, W, C, D>(
         }
 
         if warning_tick.expired {
-            set_relay_enabled(
-                relay_servos_pin,
-                false,
-                config::SERVO_RELAY_ACTIVE_HIGH,
-            );
+            set_relay_enabled(relay_servos_pin, false, config::SERVO_RELAY_ACTIVE_HIGH);
+            request_pi_shutdown(uart, state);
             let _ = ws.write(brightness(
                 core::iter::once(RGB8 { r: 255, g: 0, b: 0 }),
                 100,
@@ -155,17 +154,9 @@ pub fn handle_battery_voltage<U, R1, R2, W, C, D>(
         state.warning_clear();
 
         if state.servos_permanently_disabled || !state.servos_enabled_by_command {
-            set_relay_enabled(
-                relay_servos_pin,
-                false,
-                config::SERVO_RELAY_ACTIVE_HIGH,
-            );
+            set_relay_enabled(relay_servos_pin, false, config::SERVO_RELAY_ACTIVE_HIGH);
         } else {
-            set_relay_enabled(
-                relay_servos_pin,
-                true,
-                config::SERVO_RELAY_ACTIVE_HIGH,
-            );
+            set_relay_enabled(relay_servos_pin, true, config::SERVO_RELAY_ACTIVE_HIGH);
         }
 
         if state.all_shutdown_triggered {
@@ -206,11 +197,7 @@ pub fn handle_adc_failure<U, R1, R2, W>(
         return;
     }
 
-    set_relay_enabled(
-        relay_servos_pin,
-        false,
-        config::SERVO_RELAY_ACTIVE_HIGH,
-    );
+    set_relay_enabled(relay_servos_pin, false, config::SERVO_RELAY_ACTIVE_HIGH);
     set_relay_enabled(relay_all_pin, false, config::ALL_RELAY_ACTIVE_HIGH);
     let _ = ws.write(brightness(
         core::iter::once(RGB8 { r: 255, g: 0, b: 0 }),

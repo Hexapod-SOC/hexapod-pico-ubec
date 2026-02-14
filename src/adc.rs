@@ -105,8 +105,10 @@ pub fn compute_batt_voltage(v_pin: f32) -> f32 {
     (v_pin * VOLTGAIN) + OFFSET
 }
 
+#[allow(unused_variables)]
 pub fn compute_batt_current(a_pin: f32) -> f32 {
-    const VOLTGAIN: f32 = 5.0;
-    let amplifier_voltage = a_pin * VOLTGAIN;
-    -49.09 * amplifier_voltage + 190.00
+    0.0
+    //    const VOLTGAIN: f32 = 5.0;
+    //    let amplifier_voltage = a_pin * VOLTGAIN;
+    //    -49.09 * amplifier_voltage + 190.00
 }

@@ -13,6 +13,9 @@ pub const WARNING_ITERATIONS: u32 = (WARNING_TIME_SEC * 1000) / LOOP_DELAY_MS;
 pub const SHUTDOWN_COUNTDOWN_STEP_ITER: u32 = 20;
 pub const WARNING_COUNTDOWN_STEP_ITER: u32 = 20;
 
+// Temporary test override: set to Some(8.0) to force voltage reading
+pub const FORCE_BATT_VOLTAGE: Option<f32> = None; //Some(8.0);
+
 // Relay polarity configuration
 // true = active-high, false = active-low
 pub const SERVO_RELAY_ACTIVE_HIGH: bool = true;

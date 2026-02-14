@@ -214,7 +214,8 @@ fn main() -> ! {
             // Apply voltage divider calculations to get actual battery voltage and current
             // ADS1115 gives us 16-bit precision with ±4.096V range
             // Resolution: 0.000125V per step (much better than internal 12-bit ADC)
-            let batt_voltage = compute_batt_voltage(v_pin);
+            let batt_voltage =
+                config::FORCE_BATT_VOLTAGE.unwrap_or_else(|| compute_batt_voltage(v_pin));
             let _batt_current = compute_batt_current(a_pin);
 
             handle_battery_voltage(

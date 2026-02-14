@@ -8,6 +8,7 @@ pub struct PowerState {
     pub shutdown_active: bool,
     shutdown_counter: u32,
     shutdown_iterations: u32,
+    pi_shutdown_sent: bool,
 }
 
 pub struct ShutdownTick {
@@ -32,6 +33,16 @@ impl PowerState {
             shutdown_active: false,
             shutdown_counter: 0,
             shutdown_iterations: 0,
+            pi_shutdown_sent: false,
+        }
+    }
+
+    pub fn mark_pi_shutdown_sent(&mut self) -> bool {
+        if self.pi_shutdown_sent {
+            false
+        } else {
+            self.pi_shutdown_sent = true;
+            true
         }
     }
 
